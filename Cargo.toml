@@ -27,3 +27,10 @@ conduit-network = { path = "crates/conduit-network" }
 conduit-protocol = { path = "crates/conduit-protocol" }
 tokio = { workspace = true }
 local-ip-address = "0.6"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+directories = "6"
+toml = "1"
+serde = { version = "1", features = ["derive"] }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"

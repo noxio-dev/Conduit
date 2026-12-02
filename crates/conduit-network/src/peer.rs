@@ -16,6 +16,10 @@ pub struct Peer {
 
 impl Peer {
     pub fn new(stream: TcpStream) -> Self {
+        // Latency matters more than packet efficiency for cursor and input
+        // events, so disable Nagle's algorithm.
+        let _ = stream.set_nodelay(true);
+
         Self { stream }
     }
 

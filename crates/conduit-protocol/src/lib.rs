@@ -51,6 +51,10 @@ pub enum TcpMessage {
     UdpRegistration { port: u16 },
     /// Reliable text message.
     Text { text: String },
+    /// Round-trip latency probe.
+    Ping { id: u64 },
+    /// Reply to a latency probe.
+    Pong { id: u64 },
     /// Clean session shutdown.
     Quit,
 }

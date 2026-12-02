@@ -1,22 +1,30 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use conduit_network::{DatagramSocket, Listener, NetworkError, Peer, PeerWriter};
 use conduit_protocol::{
     ClientHello, PROTOCOL_VERSION, RealtimeMessage, ServerHello, TcpMessage, decode, encode,
 };
-use local_ip_address::list_afinet_netifas;
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use tokio::time::{Duration, MissedTickBehavior};
 
 use crate::PORT;
+use crate::control::{self, ClientInfo, ConnectionInfo, Role, Status, StatusProvider};
 
 type ClientId = u64;
 
 struct Client {
     label: String,
+    os: String,
+    tcp_addr: SocketAddr,
     udp_addr: Option<SocketAddr>,
     tcp_tx: mpsc::Sender<TcpMessage>,
+    connected_at: Instant,
+    ping_ms: Option<u64>,
+    pending_ping: Option<(u64, Instant)>,
 }
 
 #[derive(Default)]
@@ -24,16 +32,53 @@ struct Inner {
     clients: HashMap<ClientId, Client>,
     udp_routes: HashMap<SocketAddr, ClientId>,
     next_id: ClientId,
+    next_ping_id: u64,
 }
 
-#[derive(Clone, Default)]
-struct ServerState {
+#[derive(Clone)]
+pub struct ServerState {
     inner: Arc<Mutex<Inner>>,
+    started: Instant,
 }
 
 impl ServerState {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner::default())),
+            started: Instant::now(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().expect("server state poisoned")
+    }
+
+    fn status(&self) -> Status {
+        let inner = self.lock();
+
+        let mut clients: Vec<ClientInfo> = inner
+            .clients
+            .iter()
+            .map(|(id, client)| ClientInfo {
+                id: *id,
+                address: client.tcp_addr.to_string(),
+                os: client.os.clone(),
+                ping_ms: client.ping_ms,
+                udp_registered: client.udp_addr.is_some(),
+                connected_secs: client.connected_at.elapsed().as_secs(),
+            })
+            .collect();
+
+        clients.sort_by_key(|client| client.id);
+
+        Status {
+            role: Role::Server,
+            uptime_secs: self.started.elapsed().as_secs(),
+            connection: ConnectionInfo::Server {
+                listen_addr: format!("0.0.0.0:{PORT}"),
+                clients,
+            },
+        }
     }
 
     fn next_id(&self) -> ClientId {
@@ -42,15 +87,27 @@ impl ServerState {
         inner.next_id
     }
 
-    fn register(&self, id: ClientId, label: String, tcp_tx: mpsc::Sender<TcpMessage>) {
+    fn register(
+        &self,
+        id: ClientId,
+        tcp_addr: SocketAddr,
+        os: String,
+        label: String,
+        tcp_tx: mpsc::Sender<TcpMessage>,
+    ) {
         let mut inner = self.lock();
 
         inner.clients.insert(
             id,
             Client {
                 label,
+                os,
+                tcp_addr,
                 udp_addr: None,
                 tcp_tx,
+                connected_at: Instant::now(),
+                ping_ms: None,
+                pending_ping: None,
             },
         );
     }
@@ -106,12 +163,35 @@ impl ServerState {
             .collect()
     }
 
-    fn client_count(&self) -> usize {
-        self.lock().clients.len()
+    fn begin_pings(&self) -> Vec<(u64, mpsc::Sender<TcpMessage>)> {
+        let mut inner = self.lock();
+        inner.next_ping_id = inner.next_ping_id.wrapping_add(1);
+        let ping_id = inner.next_ping_id;
+        let now = Instant::now();
+
+        inner
+            .clients
+            .values_mut()
+            .map(|client| {
+                client.pending_ping = Some((ping_id, now));
+                (ping_id, client.tcp_tx.clone())
+            })
+            .collect()
     }
 
-    fn udp_client_count(&self) -> usize {
-        self.lock().udp_routes.len()
+    fn handle_pong(&self, id: ClientId, ping_id: u64) {
+        let mut inner = self.lock();
+
+        let Some(client) = inner.clients.get_mut(&id) else {
+            return;
+        };
+
+        if let Some((pending_id, sent_at)) = client.pending_ping
+            && pending_id == ping_id
+        {
+            client.ping_ms = Some(sent_at.elapsed().as_millis() as u64);
+            client.pending_ping = None;
+        }
     }
 
     async fn send_tcp(&self, id: ClientId, message: TcpMessage) {
@@ -158,63 +238,42 @@ impl ServerState {
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    println!("\nStarting Conduit server...\n");
-
+    let state = ServerState::new();
     let listener = Listener::bind(&format!("0.0.0.0:{PORT}")).await?;
     let udp = Arc::new(DatagramSocket::bind(&format!("0.0.0.0:{PORT}")).await?);
+    let control_listener = TcpListener::bind(control::control_addr()).await?;
 
-    let state = ServerState::default();
-    let server_version = env!("CARGO_PKG_VERSION");
+    let provider: StatusProvider = {
+        let state = state.clone();
+        Arc::new(move || state.status())
+    };
 
-    println!("Conduit server v{server_version}");
-    println!("Protocol version: {PROTOCOL_VERSION}");
-    println!("TCP listening on port {PORT} (reliable sync)");
-    println!("UDP listening on port {PORT} (real-time messages)");
-
-    println!("\nAvailable IP addresses:");
-
-    let interfaces = list_afinet_netifas()?;
-    let mut found = false;
-
-    for (name, ip) in interfaces {
-        if ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified() {
-            println!("  {} ({})", ip, name);
-            println!("  Connect using: {}:{}", ip, PORT);
-            found = true;
-        }
-    }
-
-    if !found {
-        println!("  No local IPv4 address found.");
-    }
-
-    println!("\nWaiting for connections...");
-    println!("Server console: type a message to broadcast it over TCP.");
-    println!("Commands: /udp <text> to broadcast a real-time UDP message.\n");
-
-    spawn_console(state.clone(), Arc::clone(&udp));
+    control::spawn(control_listener, provider);
+    spawn_ping_loop(state.clone());
     spawn_udp_receiver(Arc::clone(&udp), state.clone());
+
+    println!(
+        "[Server] Conduit {} listening on TCP/UDP port {PORT} (protocol {PROTOCOL_VERSION})",
+        env!("CARGO_PKG_VERSION")
+    );
 
     loop {
         let peer = listener.accept().await?;
         let state = state.clone();
 
         tokio::spawn(async move {
-            if let Err(error) = handle_peer(peer, state, server_version).await {
+            if let Err(error) = handle_peer(peer, state).await {
                 eprintln!("[Server] Connection error: {error}");
             }
         });
     }
 }
 
-async fn handle_peer(
-    peer: Peer,
-    state: ServerState,
-    server_version: &'static str,
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn handle_peer(peer: Peer, state: ServerState) -> Result<(), Box<dyn std::error::Error>> {
+    let server_version = env!("CARGO_PKG_VERSION");
     let tcp_addr = peer.peer_addr()?;
 
-    println!("\n[Server] Incoming connection from {tcp_addr}...");
+    println!("[Server] Incoming connection from {tcp_addr}...");
 
     let (mut reader, mut writer) = peer.split();
 
@@ -283,7 +342,7 @@ async fn handle_peer(
     // Each client gets its own outgoing queue. This is what lets the server
     // (and other tasks) push messages asynchronously without owning the socket.
     let (tcp_tx, tcp_rx) = mpsc::channel(64);
-    state.register(id, label.clone(), tcp_tx);
+    state.register(id, tcp_addr, hello.os.clone(), label.clone(), tcp_tx);
     spawn_tcp_writer(writer, tcp_rx);
 
     println!(
@@ -346,6 +405,14 @@ async fn handle_peer(
                     .await;
             }
 
+            TcpMessage::Ping { id: ping_id } => {
+                state.send_tcp(id, TcpMessage::Pong { id: ping_id }).await;
+            }
+
+            TcpMessage::Pong { id: ping_id } => {
+                state.handle_pong(id, ping_id);
+            }
+
             TcpMessage::Quit => {
                 println!("[Server] {label} is leaving.");
                 break;
@@ -377,6 +444,24 @@ fn spawn_tcp_writer(mut writer: PeerWriter, mut messages: mpsc::Receiver<TcpMess
             if let Err(error) = writer.send(&data).await {
                 eprintln!("[Server] TCP send error: {error}");
                 break;
+            }
+        }
+    });
+}
+
+fn spawn_ping_loop(state: ServerState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(2));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        loop {
+            ticker.tick().await;
+
+            for (ping_id, sender) in state.begin_pings() {
+                if sender.send(TcpMessage::Ping { id: ping_id }).await.is_err() {
+                    // The writer task already stopped; the reader loop will
+                    // clean up this client.
+                }
             }
         }
     });
@@ -429,71 +514,6 @@ fn spawn_udp_receiver(udp: Arc<DatagramSocket>, state: ServerState) {
                         .await;
                 }
             }
-        }
-    });
-}
-
-fn spawn_console(state: ServerState, udp: Arc<DatagramSocket>) {
-    tokio::spawn(async move {
-        let (line_tx, mut line_rx) = mpsc::channel::<String>(32);
-
-        // Stdin is blocking: keep it on the blocking pool and forward lines
-        // to an async task that can broadcast without blocking the runtime.
-        tokio::task::spawn_blocking(move || {
-            use std::io::BufRead;
-
-            for line in std::io::stdin().lock().lines() {
-                match line {
-                    Ok(line) => {
-                        if line_tx.blocking_send(line).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        eprintln!("[Server] Console read error: {error}");
-                        break;
-                    }
-                }
-            }
-        });
-
-        while let Some(line) = line_rx.recv().await {
-            let line = line.trim();
-
-            if line.is_empty() {
-                continue;
-            }
-
-            if let Some(text) = line.strip_prefix("/udp ") {
-                state
-                    .broadcast_udp(
-                        &udp,
-                        &RealtimeMessage::Text {
-                            text: format!("[Server] {text}"),
-                        },
-                        None,
-                    )
-                    .await;
-
-                println!(
-                    "[Server] UDP message sent to {} client(s).",
-                    state.udp_client_count()
-                );
-
-                continue;
-            }
-
-            let text = match line.strip_prefix("/tcp ") {
-                Some(text) => format!("[Server] {text}"),
-                None => format!("[Server] {line}"),
-            };
-
-            state.broadcast_tcp(TcpMessage::Text { text }).await;
-
-            println!(
-                "[Server] TCP message sent to {} client(s).",
-                state.client_count()
-            );
         }
     });
 }
