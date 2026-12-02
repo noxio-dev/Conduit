@@ -1,4 +1,5 @@
-use conduit_network::{connect, Listener};
+
+use conduit_network::{connect, Listener, NetworkError};
 use local_ip_address::list_afinet_netifas;
 
 use std::io::{self, Write};
@@ -17,7 +18,7 @@ fn prompt(message: &str) -> io::Result<String> {
 }
 
 async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
-    println!("\nStarting Conduit server...\n");
+    println!("\nStarting Conduit chat server...\n");
 
     let listener = Listener::bind(&format!("0.0.0.0:{PORT}")).await?;
 
@@ -25,7 +26,6 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     println!("\nAvailable IP addresses:");
 
     let interfaces = list_afinet_netifas()?;
-
     let mut found = false;
 
     for (name, ip) in interfaces {
@@ -45,27 +45,37 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let mut peer = listener.accept().await?;
 
-        println!("New client connected!");
+        println!("[Server] New client connected!");
 
         tokio::spawn(async move {
             loop {
                 match peer.receive().await {
-                    Ok(message) => {
-                        println!(
-                            "Received: {}",
-                            String::from_utf8_lossy(&message)
-                        );
+                    Ok(data) => {
+                        let message = String::from_utf8_lossy(&data);
 
-                        if let Err(error) =
-                            peer.send(b"Hello from Conduit server!").await
-                        {
-                            eprintln!("Send error: {error}");
+                        println!("\n[Client] {message}");
+
+                        if message == "/quit" {
+                            let _ = peer.send(b"Goodbye!").await;
+                            println!("[Server] Client disconnected.");
+                            break;
+                        }
+
+                        let response = format!("Server received: {message}");
+
+                        if let Err(error) = peer.send(response.as_bytes()).await {
+                            eprintln!("[Server] Send error: {error}");
                             break;
                         }
                     }
 
+                    Err(NetworkError::ConnectionClosed) => {
+                        println!("[Server] Client disconnected.");
+                        break;
+                    }
+
                     Err(error) => {
-                        println!("Client disconnected: {error}");
+                        println!("[Server] Connection error: {error}");
                         break;
                     }
                 }
@@ -75,13 +85,12 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run_client() -> Result<(), Box<dyn std::error::Error>> {
-    println!("\nConduit Client\n");
+    println!("\nConduit Chat Client\n");
 
     let address = prompt("Server IP address: ")?;
 
     let socket_addr: SocketAddr = match address.parse::<SocketAddr>() {
         Ok(addr) => addr,
-
         Err(_) => {
             let ip: IpAddr = address.parse()?;
             SocketAddr::new(ip, PORT)
@@ -92,16 +101,29 @@ async fn run_client() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut peer = connect(&socket_addr.to_string()).await?;
 
-    println!("Connected successfully!\n");
+    println!("Connected successfully!");
+    println!("Type a message and press Enter.");
+    println!("Type /quit to disconnect.\n");
 
-    peer.send(b"Hello from Conduit client!").await?;
+    loop {
+        let message = prompt("You > ")?;
 
-    let response = peer.receive().await?;
+        if message.is_empty() {
+            continue;
+        }
 
-    println!(
-        "Server response: {}",
-        String::from_utf8_lossy(&response)
-    );
+        peer.send(message.as_bytes()).await?;
+
+        let response = peer.receive().await?;
+        let response = String::from_utf8_lossy(&response);
+
+        println!("\n{response}\n");
+
+        if message == "/quit" {
+            println!("Disconnected from server.");
+            break;
+        }
+    }
 
     Ok(())
 }
