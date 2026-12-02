@@ -1,7 +1,7 @@
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::peer::Peer;
 use crate::error::NetworkError;
+use crate::peer::Peer;
 
 pub struct Listener {
     listener: TcpListener,

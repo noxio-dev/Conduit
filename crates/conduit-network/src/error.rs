@@ -8,6 +8,9 @@ pub enum NetworkError {
     #[error("Message exceeds maximum frame size")]
     FrameTooLarge,
 
+    #[error("Datagram exceeds maximum datagram size")]
+    DatagramTooLarge,
+
     #[error("Connection closed")]
     ConnectionClosed,
 }

@@ -1,10 +1,9 @@
-
 use serde::{Deserialize, Serialize};
 
-/// Version du format et des règles du protocole Conduit.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Version of the Conduit protocol format and rules.
+pub const PROTOCOL_VERSION: u16 = 2;
 
-/// Informations envoyées par le client lors de la connexion.
+/// Information sent by the client on connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientHello {
     pub protocol_version: u16,
@@ -12,7 +11,7 @@ pub struct ClientHello {
     pub os: String,
 }
 
-/// Réponse du serveur après vérification du client.
+/// Server response after client verification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerHello {
     pub accepted: bool,
@@ -41,14 +40,40 @@ impl ServerHello {
     }
 }
 
-/// Sérialise un message en JSON.
+/// Reliable message exchanged over TCP after the handshake.
+///
+/// TCP guarantees ordering and delivery: use it for anything that must
+/// arrive (chat, state synchronization, commands).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TcpMessage {
+    /// Announces the client's UDP socket port for real-time messages.
+    UdpRegistration { port: u16 },
+    /// Reliable text message.
+    Text { text: String },
+    /// Clean session shutdown.
+    Quit,
+}
+
+/// Real-time message exchanged over UDP.
+///
+/// UDP guarantees neither delivery, ordering, nor uniqueness: reserve it for
+/// data that can be lost or superseded (cursor, keystrokes, etc.).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RealtimeMessage {
+    /// Cursor position.
+    Cursor { x: f32, y: f32 },
+    /// Real-time text (demo while waiting for cursor movements).
+    Text { text: String },
+}
+
+/// Serializes a message to JSON.
 pub fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(message)
 }
 
-/// Désérialise un message JSON.
-pub fn decode<T: for<'de> Deserialize<'de>>(
-    data: &[u8],
-) -> Result<T, serde_json::Error> {
+/// Deserializes a JSON message.
+pub fn decode<T: for<'de> Deserialize<'de>>(data: &[u8]) -> Result<T, serde_json::Error> {
     serde_json::from_slice(data)
 }
