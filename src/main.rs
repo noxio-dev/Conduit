@@ -1,5 +1,7 @@
-
 use conduit_network::{connect, Listener, NetworkError};
+use conduit_protocol::{
+    decode, encode, ClientHello, ServerHello, PROTOCOL_VERSION,
+};
 use local_ip_address::list_afinet_netifas;
 
 use std::io::{self, Write};
@@ -22,7 +24,12 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = Listener::bind(&format!("0.0.0.0:{PORT}")).await?;
 
+    let server_version = env!("CARGO_PKG_VERSION");
+
+    println!("Conduit server v{server_version}");
+    println!("Protocol version: {PROTOCOL_VERSION}");
     println!("Server listening on port {PORT}");
+
     println!("\nAvailable IP addresses:");
 
     let interfaces = list_afinet_netifas()?;
@@ -45,8 +52,78 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let mut peer = listener.accept().await?;
 
-        println!("[Server] New client connected!");
+        println!("\n[Server] Incoming connection...");
 
+        // Receive client identification.
+        let data = match peer.receive().await {
+            Ok(data) => data,
+            Err(error) => {
+                eprintln!("[Server] Failed to receive handshake: {error}");
+                continue;
+            }
+        };
+
+        // Decode client identification.
+        let hello: ClientHello = match decode(&data) {
+            Ok(hello) => hello,
+            Err(error) => {
+                eprintln!("[Server] Invalid handshake: {error}");
+                continue;
+            }
+        };
+
+        println!(
+            "[Server] Client identification: OS={}, version={}, protocol={}",
+            hello.os,
+            hello.app_version,
+            hello.protocol_version
+        );
+
+        // Check protocol version.
+        if hello.protocol_version != PROTOCOL_VERSION {
+            let response = ServerHello::rejected(
+                server_version,
+                &format!(
+                    "Protocol version mismatch. Server uses {}, client uses {}.",
+                    PROTOCOL_VERSION,
+                    hello.protocol_version
+                ),
+            );
+
+            peer.send(&encode(&response)?).await?;
+
+            println!("[Server] Connection rejected: protocol mismatch.");
+            continue;
+        }
+
+        // Check Conduit application version.
+        if hello.app_version != server_version {
+            let response = ServerHello::rejected(
+                server_version,
+                &format!(
+                    "Version mismatch. Server uses {}, client uses {}.",
+                    server_version,
+                    hello.app_version
+                ),
+            );
+
+            peer.send(&encode(&response)?).await?;
+
+            println!("[Server] Connection rejected: version mismatch.");
+            continue;
+        }
+
+        // Accept client.
+        let response = ServerHello::accepted(server_version);
+        peer.send(&encode(&response)?).await?;
+
+        println!(
+            "[Server] Client accepted! Running Conduit {} on {}.",
+            hello.app_version,
+            hello.os
+        );
+
+        // Start chat only after successful handshake.
         tokio::spawn(async move {
             loop {
                 match peer.receive().await {
@@ -97,14 +174,53 @@ async fn run_client() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    println!("\nConnecting to {}...", socket_addr);
+    let app_version = env!("CARGO_PKG_VERSION");
+
+    println!("\nConduit v{app_version}");
+    println!("Protocol version: {PROTOCOL_VERSION}");
+    println!("Connecting to {}...", socket_addr);
 
     let mut peer = connect(&socket_addr.to_string()).await?;
 
-    println!("Connected successfully!");
+    println!("Connected to server!");
+    println!("Sending identification...");
+
+    // Send client identification.
+    let hello = ClientHello {
+        protocol_version: PROTOCOL_VERSION,
+        app_version: app_version.to_string(),
+        os: std::env::consts::OS.to_string(),
+    };
+
+    peer.send(&encode(&hello)?).await?;
+
+    // Wait for server response.
+    let data = peer.receive().await?;
+    let response: ServerHello = decode(&data)?;
+
+    // Check server decision.
+    if !response.accepted {
+        println!("\nConnection refused!");
+
+        if let Some(reason) = response.reason {
+            println!("Reason: {reason}");
+        }
+
+        println!("Server version: {}", response.app_version);
+
+        return Ok(());
+    }
+
+    println!(
+        "\nConnection accepted! Server version: {}",
+        response.app_version
+    );
+
+    println!("\nWelcome to Conduit Chat!");
     println!("Type a message and press Enter.");
     println!("Type /quit to disconnect.\n");
 
+    // Chat loop.
     loop {
         let message = prompt("You > ")?;
 

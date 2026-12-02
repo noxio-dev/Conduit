@@ -8,6 +8,7 @@ license = "GPL-3.0-or-later"
 resolver = "2"
 members = [
     "crates/conduit-network",
+    "crates/conduit-protocol",
 ]
 
 [workspace.package]
@@ -23,5 +24,6 @@ tracing-subscriber = "0.3"
 
 [dependencies]
 conduit-network = { path = "crates/conduit-network" }
+conduit-protocol = { path = "crates/conduit-protocol" }
 tokio = { workspace = true }
 local-ip-address = "0.6"
